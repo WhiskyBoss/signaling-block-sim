@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>鐵道號誌閉塞模擬 Block Signaling Sim</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#14101f;color:#efeaff}
+header{padding:22px 16px 6px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,40px)}h1 span{color:#facc15}
+.sub{color:#c4b5e8;line-height:1.65}main{max-width:1100px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+.card{background:#211a38;border:1px solid #43356e;border-radius:16px;padding:16px;box-shadow:0 8px 30px #0007}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+label{font-size:13px;color:#c4b5e8;display:grid;gap:5px}input[type=range]{width:100%}output{color:#facc15;font-weight:800}
+button{background:#7c3aed;color:#fff;border:0;border-radius:999px;padding:9px 15px;font-weight:700;cursor:pointer;margin:4px 4px 4px 0}
+button.alt{background:#3b2d63}button:disabled{opacity:.45}.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+table{width:100%;border-collapse:collapse;font-size:13.5px}td,th{padding:6px 7px;border-bottom:1px solid #43356e;text-align:left}
+th{color:#facc15}canvas{width:100%;background:#120d24;border:1px solid #43356e;border-radius:12px}
+#track{height:300px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.kpi{background:#1a1430;border-radius:12px;padding:12px}.kpi b{display:block;font-size:20px;color:#facc15}
+.muted{color:#c4b5e8;font-size:13px;line-height:1.65}.big{font-size:20px;font-weight:800;color:#facc15}
+footer{max-width:1100px;margin:auto;padding:0 16px 34px;color:#a99bd4;font-size:13px;line-height:1.7}code{color:#fde68a}
+.dot{display:inline-block;width:12px;height:12px;border-radius:50%;vertical-align:-1px}
+</style></head><body>
+<header><h1>🚦 鐵道號誌閉塞模擬 <span>Block Signaling Sim</span></h1>
+<p class="sub">固定閉塞（fixed block）區間、三顯示號誌（紅／黃／綠）、聯鎖進路鎖閉（interlocking route locking）與多列車運動學模擬：列車依煞車曲線在紅燈前停車，系統即時檢查「同一閉塞不得有兩列車」的安全不變量，並計算最小班距（headway）與路線容量。</p></header>
+<main>
+<section class="card"><h2>路線與列車參數</h2><div class="grid" id="controls"></div>
+<div class="row"><button id="play">▶ 開始／暫停</button><button class="alt" id="reset">重置</button>
+<button class="alt" id="step">單步 +5 秒</button><span class="muted" id="clock"></span></div></section>
+<section class="card"><canvas id="track" width="980" height="340"></canvas>
+<p class="muted"><span class="dot" style="background:#ef4444"></span> 紅：下一閉塞佔用，停車　
+<span class="dot" style="background:#facc15"></span> 黃：下一閉塞淨空、再下一閉塞佔用，減速　
+<span class="dot" style="background:#22c55e"></span> 綠：前方至少兩閉塞淨空。閉塞底色：紫＝佔用、深色＝淨空。</p>
+<div class="kpis" id="kpis"></div></section>
+<section class="card"><h2>列車狀態</h2><div id="trains"></div></section>
+<section class="card"><h2>聯鎖進路鎖閉示範（交分道岔區）</h2>
+<p class="muted">四條進路共用道岔區：R1（上行直通）與 R3（下行直通）互不衝突；R2（上行待避）與 R1、R3、R4 衝突；R4（下行待避）與 R2、R3 衝突。鎖閉一條進路後，衝突進路不得再鎖閉，直到釋放（列車通過並出清）為止——這是聯鎖避免側撞的核心邏輯。</p>
+<div class="row" id="routes"></div><p class="muted" id="routeLog"></p></section>
+<section class="card"><h2>最小班距模型</h2><p class="muted">
+煞車距離 <code>d<sub>b</sub> = v²/(2b)</code>。固定閉塞下，後車車頭與前車車尾的最小間距須涵蓋煞車距離、反應距離
+<code>v·t<sub>r</sub></code>、安全餘裕與閉塞量化誤差（最不利時前車剛進入下一閉塞，後車多等一個閉塞長度）：
+<code>D = d<sub>b</sub> + v·t<sub>r</sub> + margin + blockLength</code>；
+班距時間 <code>H = (D + trainLength)/v</code>，容量 <code>3600/H</code> 列／小時。
+閉塞越短，量化浪費越小、容量越高——但號誌機與軌道電路成本越高，這正是移動閉塞（CBTC）想消除的浪費。</p>
+<div id="headwayTable"></div></section>
+</main>
+<footer><p><strong>免責聲明 Disclaimer：</strong>非營利教育用途。本頁為教學模型（示意／approximations）：簡化了號誌顯示規則、進路鎖閉釋放、列車動力學與坡度／黏著效應，數值不得用於真實鐵道營運或號誌設計。</p></footer>
+<script>
+"use strict";
+var DEFAULTS={blocks:10,blockLength:800,trainCount:4,headwaySec:75,vmaxKmh:100,
+  accel:0.7,brake:0.8,trainLength:200,reactionSec:3,marginM:50,cautionKmh:45};
+function brakingDistance(vMs,brake){return vMs*vMs/(2*brake);}
+function minHeadway(p){
+  var v=p.vmaxKmh/3.6;
+  var db=brakingDistance(v,p.brake);
+  var reaction=v*(p.reactionSec||0);
+  var gap=db+reaction+(p.marginM||0)+p.blockLength;
+  var spacing=gap+p.trainLength;             // head-to-head
+  var timeSec=spacing/v;
+  return{vMs:v,brakingM:db,reactionM:reaction,gapM:gap,spacingM:spacing,
+         timeSec:timeSec,trainsPerHour:3600/timeSec};
+}
+/* 3-aspect logic: occupancy[i] = train id or null.
+   Signal at entry of block i protects block i. */
+function signalAspect(occupancy,i){
+  if(i>=occupancy.length)return"green";
+  if(occupancy[i]!=null)return"red";
+  if(i+1<occupancy.length&&occupancy[i+1]!=null)return"yellow";
+  return"green";
+}
+/* ---- interlocking ---- */
+var ROUTES={R1:{name:"R1 上行直通",conflicts:["R2"]},
+            R2:{name:"R2 上行待避（跨線）",conflicts:["R1","R3","R4"]},
+            R3:{name:"R3 下行直通",conflicts:["R2","R4"]},
+            R4:{name:"R4 下行待避（跨線）",conflicts:["R2","R3"]}};
+function createInterlocking(){
+  var locked={};
+  return{
+    locked:locked,
+    tryLock:function(id){
+      if(!ROUTES[id])return{ok:false,reason:"未知進路 "+id};
+      if(locked[id])return{ok:false,reason:id+" 已鎖閉"};
+      var conf=ROUTES[id].conflicts.filter(function(c){return locked[c];});
+      if(conf.length)return{ok:false,reason:"與已鎖閉進路 "+conf.join("、")+" 衝突，聯鎖拒絕"};
+      locked[id]=true;return{ok:true,reason:id+" 鎖閉成功"};
+    },
+    release:function(id){if(!locked[id])return{ok:false,reason:id+" 未鎖閉"};
+      delete locked[id];return{ok:true,reason:id+" 已釋放（出清）"};},
+    isLocked:function(id){return !!locked[id];}
+  };
+}
+/* ---- multi-train simulation ---- */
+function createSim(p){
+  var trains=[];
+  for(var i=0;i<p.trainCount;i++)
+    trains.push({id:i+1,head:p.trainLength,tail:0,speed:0,spawnAt:i*p.headwaySec,
+      active:false,finished:false,delaySec:0,minGap:Infinity});
+  return{params:p,t:0,trains:trains,violations:0,finishedCount:0};
+}
+function occupancyOf(sim){
+  var p=sim.params,occ=new Array(p.blocks).fill(null);
+  sim.trains.forEach(function(tr){
+    if(!tr.active||tr.finished)return;
+    var a=Math.max(0,Math.floor(tr.tail/p.blockLength));
+    var b=Math.min(p.blocks-1,Math.floor(Math.min(tr.head,p.blocks*p.blockLength-1)/p.blockLength));
+    for(var i=a;i<=b;i++){if(occ[i]==null)occ[i]=tr.id;}
+  });
+  return occ;
+}
+function countViolations(sim){
+  var p=sim.params,seen={},bad=0;
+  sim.trains.forEach(function(tr){
+    if(!tr.active||tr.finished)return;
+    var a=Math.max(0,Math.floor(tr.tail/p.blockLength));
+    var b=Math.min(p.blocks-1,Math.floor(Math.min(tr.head,p.blocks*p.blockLength-1)/p.blockLength));
+    for(var i=a;i<=b;i++){if(seen[i]!=null&&seen[i]!==tr.id)bad++;seen[i]=tr.id;}
+  });
+  return bad;
+}
+function stepSim(sim,dt){
+  var n=Math.max(1,Math.ceil(dt/0.1)),sub=dt/n;
+  for(var k=0;k<n;k++)stepOnce(sim,sub);
+  sim.violations+=countViolations(sim);
+  return sim;
+}
+function stepOnce(sim,dt){
+  var p=sim.params,vmax=p.vmaxKmh/3.6,caution=p.cautionKmh/3.6,lineLen=p.blocks*p.blockLength;
+  sim.t+=dt;
+  var occ=occupancyOf(sim);
+  // spawn
+  sim.trains.forEach(function(tr){
+    if(!tr.active&&!tr.finished&&sim.t>=tr.spawnAt){
+      var entryClear=occupancyOf(sim)[0]==null; // fresh: queued trains must not co-spawn
+      if(entryClear){tr.active=true;tr.head=p.trainLength;tr.tail=0;tr.speed=Math.min(vmax,8);}
+      else tr.delaySec+=dt;
+    }
+  });
+  occ=occupancyOf(sim);
+  // move front-to-back so leaders vacate first
+  var order=sim.trains.filter(function(t){return t.active&&!t.finished;})
+                      .sort(function(a,b){return b.head-a.head;});
+  order.forEach(function(tr){
+    var myBlock=Math.min(p.blocks-1,Math.floor(tr.head/p.blockLength));
+    var aspect=signalAspect(occ,myBlock+1);
+    var target=vmax;
+    if(aspect==="yellow")target=Math.min(target,caution);
+    // distance to first occupied block ahead (by another train)
+    var stopDist=Infinity;
+    for(var i=myBlock+1;i<p.blocks;i++){
+      if(occ[i]!=null&&occ[i]!==tr.id){stopDist=i*p.blockLength-(p.marginM||0)-tr.head;break;}
+    }
+    if(stopDist!==Infinity){
+      var vAllow=Math.sqrt(2*p.brake*0.85*Math.max(0,stopDist));
+      target=Math.min(target,vAllow);
+      tr.minGap=Math.min(tr.minGap,stopDist+(p.marginM||0));
+    }
+    // also respect physical gap to train ahead
+    var ahead=null;
+    sim.trains.forEach(function(o){if(o!==tr&&o.active&&!o.finished&&o.tail>tr.head)
+      if(!ahead||o.tail<ahead.tail)ahead=o;});
+    if(ahead){
+      var gap=ahead.tail-tr.head;
+      tr.minGap=Math.min(tr.minGap,gap);
+      var vGap=ahead.speed+Math.sqrt(2*p.brake*0.85*Math.max(0,gap-(p.marginM||0)));
+      target=Math.min(target,vGap);
+    }
+    if(tr.speed<target)tr.speed=Math.min(target,tr.speed+p.accel*dt);
+    else tr.speed=Math.max(target,tr.speed-p.brake*dt);
+    var limit=Infinity;
+    if(stopDist!==Infinity)limit=Math.min(limit,tr.head+stopDist);
+    if(ahead)limit=Math.min(limit,ahead.tail-(p.marginM||0));
+    tr.head+=tr.speed*dt;
+    if(tr.head>limit){tr.head=Math.max(limit,tr.head-tr.speed*dt);if(limit>=tr.head)tr.head=limit;tr.speed=0;}
+    tr.tail=tr.head-p.trainLength;
+    if(tr.tail>=lineLen){tr.finished=true;tr.active=false;sim.finishedCount++;}
+    occ=occupancyOf(sim);
+  });
+  return sim;
+}
+function runSimulation(p,maxSec){
+  var sim=createSim(p),dt=0.5;
+  maxSec=maxSec||3600;
+  while(sim.t<maxSec&&sim.finishedCount<p.trainCount)stepSim(sim,dt);
+  return sim;
+}
+/* ---- UI ---- */
+var PARAMS=[
+ ["blocks","閉塞區間數",6,16,1],["blockLength","閉塞長度 (m)",300,2000,50],
+ ["trainCount","列車數",1,8,1],["headwaySec","發車間隔 (s)",30,240,5],
+ ["vmaxKmh","最高速 (km/h)",40,160,5],["brake","煞車減速度 (m/s²)",0.4,1.4,0.05],
+ ["accel","加速度 (m/s²)",0.3,1.2,0.05],["trainLength","列車長度 (m)",60,400,10]
+];
+var state={params:Object.assign({},DEFAULTS),sim:null,playing:false,interlocking:createInterlocking()};
+function el(id){return document.getElementById(id);}
+function reset(){state.sim=createSim(state.params);state.playing=false;render();}
+function render(){
+  var p=state.params,sim=state.sim,occ=occupancyOf(sim),hw=minHeadway(p);
+  el("clock").textContent="模擬時間 t = "+sim.t.toFixed(0)+" s，已完成 "+sim.finishedCount+"/"+p.trainCount+" 列";
+  el("kpis").innerHTML=
+    kpi("煞車距離（最高速）",hw.brakingM.toFixed(0)+" m")+
+    kpi("最小班距",hw.timeSec.toFixed(1)+" s")+
+    kpi("路線容量",hw.trainsPerHour.toFixed(1)+" 列/小時")+
+    kpi("安全違規（同閉塞）",String(sim.violations))+
+    kpi("發車間隔設定",p.headwaySec+" s"+(p.headwaySec<hw.timeSec?"（低於最小班距，將塞車）":""));
+  var html="<table><tr><th>列車</th><th>狀態</th><th>車頭位置</th><th>所在閉塞</th><th>速度</th><th>前方號誌</th><th>最小間距</th></tr>";
+  sim.trains.forEach(function(tr){
+    var blk=tr.active?Math.min(p.blocks-1,Math.floor(tr.head/p.blockLength)):null;
+    var asp=blk===null?"—":signalAspect(occ,blk+1);
+    html+="<tr><td>T"+tr.id+"</td><td>"+(tr.finished?"已通過":tr.active?"運行中":"等待發車")+
+      "</td><td>"+(tr.active||tr.finished?tr.head.toFixed(0)+" m":"—")+"</td><td>"+(blk===null?"—":"B"+(blk+1))+
+      "</td><td>"+(tr.speed*3.6).toFixed(0)+" km/h</td><td>"+asp+"</td><td>"+
+      (isFinite(tr.minGap)?tr.minGap.toFixed(0)+" m":"—")+"</td></tr>";
+  });
+  el("trains").innerHTML=html+"</table>";
+  var rows=[400,600,800,1200,1600].map(function(bl){
+    var q=Object.assign({},p,{blockLength:bl}),h=minHeadway(q);
+    return "<tr><td>"+bl+" m</td><td>"+h.brakingM.toFixed(0)+" m</td><td>"+h.gapM.toFixed(0)+
+      " m</td><td>"+h.timeSec.toFixed(1)+" s</td><td>"+h.trainsPerHour.toFixed(1)+"</td></tr>";}).join("");
+  el("headwayTable").innerHTML="<table><tr><th>閉塞長度</th><th>煞車距離</th><th>最小間距（頭-尾）</th><th>最小班距</th><th>容量（列/時）</th></tr>"+rows+"</table>";
+  drawTrack(occ);
+}
+function kpi(l,v){return '<div class="kpi"><span class="muted">'+l+"</span><b>"+v+"</b></div>";}
+function drawTrack(occ){
+  var cv=el("track");if(!cv||!cv.getContext)return;var ctx=cv.getContext("2d");if(!ctx)return;
+  var p=state.params,W=cv.width,H=cv.height,lineLen=p.blocks*p.blockLength;
+  var x0=40,x1=W-30,y=H/2;
+  function X(m){return x0+(x1-x0)*m/lineLen;}
+  ctx.clearRect(0,0,W,H);ctx.font="13px sans-serif";
+  for(var i=0;i<p.blocks;i++){
+    var bx=X(i*p.blockLength),bw=X((i+1)*p.blockLength)-bx;
+    ctx.fillStyle=occ[i]!=null?"#4c1d95":"#1a1430";ctx.fillRect(bx,y-52,bw-3,104);
+    ctx.fillStyle="#c4b5e8";ctx.fillText("B"+(i+1),bx+6,y-34);
+    // signal at block entry
+    var asp=signalAspect(occ,i);
+    ctx.fillStyle=asp==="red"?"#ef4444":asp==="yellow"?"#facc15":"#22c55e";
+    ctx.beginPath();ctx.arc(bx+8,y+34,9,0,7);ctx.fill();
+    ctx.strokeStyle="#0f0a1f";ctx.stroke();
+  }
+  ctx.strokeStyle="#8b7cc4";ctx.lineWidth=3;
+  ctx.beginPath();ctx.moveTo(x0,y);ctx.lineTo(x1,y);ctx.stroke();ctx.lineWidth=1;
+  state.sim.trains.forEach(function(tr){
+    if(!tr.active)return;
+    var tx=X(Math.max(0,tr.tail)),th=X(Math.min(lineLen,tr.head));
+    ctx.fillStyle="#f59e0b";ctx.fillRect(tx,y-20,Math.max(14,th-tx),40);
+    ctx.fillStyle="#1a1430";ctx.font="bold 14px sans-serif";
+    ctx.fillText("T"+tr.id,tx+6,y+5);ctx.font="13px sans-serif";
+  });
+  ctx.fillStyle="#c4b5e8";ctx.fillText("起點 → 終點（"+(lineLen/1000).toFixed(1)+" km）",x0,28);
+}
+var lastTs=null;
+function tick(ts){
+  if(state.playing&&lastTs!==null){
+    var simSec=Math.min(0.1,(ts-lastTs)/1000)*20,steps=Math.max(1,Math.round(simSec/0.5));
+    for(var i=0;i<steps;i++)stepSim(state.sim,0.5);
+    render();
+    if(state.sim.finishedCount>=state.params.trainCount)state.playing=false;
+  }
+  lastTs=ts;if(typeof requestAnimationFrame==="function")requestAnimationFrame(tick);
+}
+function init(){
+  var box=el("controls");
+  PARAMS.forEach(function(cfg){
+    var key=cfg[0],lab=document.createElement("label");
+    lab.innerHTML=cfg[1]+' <output id="out-'+key+'"></output>';
+    var inp=document.createElement("input");inp.type="range";inp.min=cfg[2];inp.max=cfg[3];inp.step=cfg[4];
+    inp.value=state.params[key];inp.id="in-"+key;
+    inp.oninput=function(){state.params[key]=parseFloat(inp.value);
+      el("out-"+key).textContent=inp.value;reset();};
+    lab.appendChild(inp);box.appendChild(lab);
+    el("out-"+key).textContent=state.params[key];
+  });
+  var rbox=el("routes");
+  Object.keys(ROUTES).forEach(function(id){
+    var b=document.createElement("button");b.className="alt";b.id="route-"+id;
+    b.textContent="鎖閉 "+ROUTES[id].name;
+    b.onclick=function(){
+      var res=state.interlocking.isLocked(id)?state.interlocking.release(id):state.interlocking.tryLock(id);
+      el("routeLog").textContent=res.reason+"。目前鎖閉："+
+        (Object.keys(state.interlocking.locked).join("、")||"（無）");
+      b.textContent=(state.interlocking.isLocked(id)?"釋放 ":"鎖閉 ")+ROUTES[id].name;
+    };
+    rbox.appendChild(b);
+  });
+  el("play").onclick=function(){state.playing=!state.playing;};
+  el("reset").onclick=reset;
+  el("step").onclick=function(){for(var i=0;i<10;i++)stepSim(state.sim,0.5);render();};
+  reset();
+  if(typeof requestAnimationFrame==="function")requestAnimationFrame(tick);
+}
+window.__app={brakingDistance:brakingDistance,minHeadway:minHeadway,signalAspect:signalAspect,
+  createInterlocking:createInterlocking,ROUTES:ROUTES,createSim:createSim,stepSim:stepSim,
+  runSimulation:runSimulation,occupancyOf:occupancyOf,countViolations:countViolations,DEFAULTS:DEFAULTS,state:state};
+init();
+</script></body></html>
